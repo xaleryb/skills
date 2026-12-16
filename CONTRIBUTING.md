@@ -410,7 +410,7 @@ gate.
 |---|---|---|---|
 | Question | is the skill well-formed and reachable? | can an agent complete real work with it? | does an agent reach for it unprompted? |
 | Needs | nothing | inference + Docker | inference |
-| Runs | every PR, including forks | on promotion, by maintainers | on promotion, by maintainers |
+| Runs | every PR, including forks | on a PR that changes the skill, by `harbor-scored` (a maintainer approves it for a fork) | on promotion, by maintainers |
 | Blocking | **yes** | no | no |
 | You run it | yes | no | no |
 
@@ -419,9 +419,10 @@ three-arm differential in [`evaluation/harbor/`](evaluation/harbor) — the agen
 real containerized tasks with no skill, with the previous version, and with the candidate,
 and the gate is `candidate − no_skill`, because a skill that does not beat the no-skill arm
 has not shown it does anything. Level 3 asks whether an agent opens the skill when nothing
-names it. Both need an inference credential no fork can hold, so both are run by maintainers
-by hand with the results attached to the pull request, and neither is asked of a
-contributor.
+names it. Level 2 needs an inference credential, so `harbor-scored` runs it on a pull request
+that changes a skill, after a maintainer approves the run; its result is an advisory status
+on the commit. Level 3 is still run by maintainers by hand. No contributor is asked to run
+either.
 
 Why these two and not a question set — and how prose deliverables are scored inside the same
 differential — is in [MAINTAINERS.md](MAINTAINERS.md).

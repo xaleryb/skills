@@ -162,6 +162,27 @@ before any suite claims it, which is the whole point of writing one.
 Last local run: 2026-08-22, Harbor 0.20.0, Ubuntu 24.04 x86_64 with no GPU —
 5 trials, 0 exceptions, every reward 1.0.
 
+## Paid comparison on a pull request
+
+`.github/workflows/harbor-scored.yml` runs the three-arm comparison below for each suite a pull
+request touches, after `Harbor oracle smoke` passes on that commit. It is advisory: the result is
+a `harbor-scored` commit status with the delta, and the full report is in the run summary.
+
+- **Who starts it.** A `workflow_run` takes the file from the default branch, so a fork's pull
+  request gets the key only after a reviewer of the `harbor-scored` environment approves the run.
+  A push to the default branch uses `harbor-scored-main`, which needs no approval.
+- **Cost cap.** `--max-budget-usd` (default $1.00 in the workflow) is passed to every arm as
+  harbor's `max_budget_usd`. It is a safety stop: harbor records a trial that reaches it as an agent
+  error, so the comparison reports the delta as unusable rather than as a miss. Choose it well above
+  the usual trial cost (about $0.03 to $0.10 on Haiku). The total is bounded by attempts
+  (`HARBOR_SCORED_ATTEMPTS`, default 3) times the suite's implemented tasks times the arms.
+- **Settings.** Both environments hold the secret `AWS_BEARER_TOKEN_BEDROCK`, the Bedrock key of
+  the account that pays. `harbor-scored` should require reviewers and allow only the default
+  branch. Repository variables: `AWS_REGION`, `HARBOR_SCORED_MODEL`, and optionally
+  `HARBOR_SCORED_ATTEMPTS` and `HARBOR_SCORED_MAX_USD_PER_TRIAL`. Without the key, the region or
+  the model, the run is skipped and the status says so.
+- **Runners.** `ubuntu-latest` only: fork code must not run on the self-hosted runners.
+
 ## The three scored arms
 
 | Arm | What the agent gets |

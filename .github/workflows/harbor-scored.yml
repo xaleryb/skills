@@ -1,0 +1,202 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+name: harbor-scored
+
+# The paid half of the Harbor smoke check: after a green "Harbor oracle smoke" run, the three-arm
+# comparison of every skill this change touches, with a model and a cap on each trial.
+# It runs the head that the smoke run tested, from this file on the default branch. A pull request
+# waits for a reviewer of the `harbor-scored` environment, because the head's code runs next to the
+# key; a push to the default branch uses `harbor-scored-main`. GitHub-hosted runners only.
+# Advisory: the result is a `harbor-scored` commit status, not a required check.
+# Design and settings: evaluation/harbor/README.md, "Paid comparison on a pull request".
+on:
+  workflow_run:  # zizmor: ignore[dangerous-triggers] -- intended: the job with the key runs the head only after the environment's approval
+    workflows: ["Harbor oracle smoke"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
+
+jobs:
+  # No secret. Decides which suites the change touches and says so on the head.
+  plan:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    outputs:
+      suites: ${{ steps.plan.outputs.suites }}
+      base: ${{ steps.plan.outputs.base }}
+      environment: ${{ steps.plan.outputs.environment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # The PR behind the commit: workflow_run.pull_requests is empty for a fork, the commit's list is not.
+          number=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '.[0].number // empty' || true)
+          if [ -n "$number" ]; then
+            files=$(gh api --paginate "repos/$REPO/pulls/$number/files" --jq '.[].filename')
+            base=$(gh api "repos/$REPO/pulls/$number" --jq '.base.sha')
+            environment=harbor-scored
+          else
+            files=$(gh api "repos/$REPO/commits/$SHA" --jq '.files[].filename')
+            base=$(gh api "repos/$REPO/commits/$SHA" --jq '.parents[0].sha')
+            environment=harbor-scored
+            if [ "$EVENT" = push ] && [ "$HEAD_REPO" = "$REPO" ] && [ "$HEAD_BRANCH" = "$DEFAULT_BRANCH" ]; then
+              environment=harbor-scored-main
+            fi
+          fi
+          suites=$(python3 - "$files" <<'PY'
+          import json, sys
+          from pathlib import Path
+          changed = {line.split("/")[1] for line in sys.argv[1].splitlines()
+                     if line.startswith("skills/") and line.count("/") >= 2}
+          suites = json.loads(Path("evaluation/harbor/suites.json").read_text(encoding="utf-8"))["suites"]
+          picked = []
+          for suite in suites:
+              if suite.get("evaluated_here") is False:
+                  continue
+              named = {suite.get("skill")} | set(suite.get("skills") or [])
+              if named & changed:
+                  picked.append(suite.get("id") or suite["skill"])
+          print(json.dumps(sorted(set(picked))))
+          PY
+          )
+          echo "suites=$suites" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "environment=$environment" >> "$GITHUB_OUTPUT"
+          if [ "$suites" = "[]" ]; then
+            echo "::notice::no skill in this change is evaluated by a suite; nothing to score"
+          else
+            gh api "repos/$REPO/statuses/$SHA" -f state=pending -f context=harbor-scored \
+              -f description="waiting for the paid comparison of $suites (a pull request needs approval)" \
+              -f target_url="$URL"
+          fi
+
+  scored:
+    needs: plan
+    if: needs.plan.outputs.suites != '[]'
+    runs-on: ubuntu-latest
+    environment: ${{ needs.plan.outputs.environment }}
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      statuses: write
+    env:
+      MODEL: ${{ vars.HARBOR_SCORED_MODEL }}
+      # Per trial: harbor's claude-code `max_budget_usd`, a safety stop and not a typical outcome.
+      # Harbor records a trial that reaches it as an agent error, so the comparison reports its
+      # delta as unusable; set the cap well above the usual trial cost (about $0.03 to $0.10 on Haiku).
+      MAX_USD: ${{ vars.HARBOR_SCORED_MAX_USD_PER_TRIAL || '1.00' }}
+      ATTEMPTS: ${{ vars.HARBOR_SCORED_ATTEMPTS || '3' }}
+      SUITES: ${{ needs.plan.outputs.suites }}
+      BASE: ${{ needs.plan.outputs.base }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      REPO: ${{ github.repository }}
+      URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ github.event.workflow_run.head_repository.full_name }}
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      # Pinned to the version evaluation/harbor/README.md documents, as in the smoke run.
+      - name: Install Harbor
+        run: | # zizmor: ignore[github-env] -- intended: PATH for the --user install of the pinned harbor; no input is written
+          python3 -m pip install --user harbor==0.20.0
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Check Docker plugins
+        run: |
+          docker compose version
+          docker buildx version
+      - name: Check the key, region and model
+        id: creds
+        env:
+          AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          if [ -n "$AWS_BEARER_TOKEN_BEDROCK" ] && [ -n "$AWS_REGION" ] && [ -n "$MODEL" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no AWS_BEARER_TOKEN_BEDROCK, AWS_REGION or HARBOR_SCORED_MODEL: the paid comparison is skipped"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run the comparison for each suite the change touches
+        if: steps.creds.outputs.present == 'true'
+        env:
+          AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          CLAUDE_CODE_USE_BEDROCK: '1'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/harbor-scored"
+          for suite in $(python3 -c 'import json,sys; print(" ".join(json.loads(sys.argv[1])))' "$SUITES"); do
+            echo "::group::$suite"
+            python3 tools/compare_harbor_skill.py --suite "$suite" --model "$MODEL" \
+              --attempts "$ATTEMPTS" --max-budget-usd "$MAX_USD" \
+              --allow-agent-host "bedrock-runtime.$AWS_REGION.amazonaws.com" \
+              --previous-ref "$BASE" --jobs-dir harbor-jobs \
+              --report-path "$RUNNER_TEMP/harbor-scored/$suite.md"
+            echo "::endgroup::"
+          done
+      - name: Summary and status
+        if: always() && steps.creds.outcome != 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRESENT: ${{ steps.creds.outputs.present }}
+          RESULT: ${{ job.status }}
+        run: |
+          set -uo pipefail
+          report_dir="$RUNNER_TEMP/harbor-scored"
+          state=success
+          if [ "$PRESENT" != true ]; then
+            description="skipped: no key, region or model is configured"
+          else
+            parts=()
+            for report in "$report_dir"/*.md; do
+              [ -f "$report" ] || continue
+              cat "$report" >> "$GITHUB_STEP_SUMMARY"
+              suite=$(basename "$report" .md)
+              if grep -q "delta above is not usable" "$report"; then
+                parts+=("$suite: unusable (an arm lost a trial)")
+              else
+                delta=$(grep -o "candidate − no_skill = [+-][0-9.]*" "$report" | head -1 | sed 's/.*= //')
+                parts+=("$suite: candidate − no_skill ${delta:-n/a}")
+              fi
+            done
+            description=$(IFS='; '; echo "${parts[*]:-no report written}")
+            [ "$RESULT" = success ] || state=error
+          fi
+          gh api "repos/$REPO/statuses/$SHA" -f state="$state" -f context=harbor-scored \
+            -f description="${description:0:139}" -f target_url="$URL"
+      - name: Upload the reports
+        if: always() && steps.creds.outputs.present == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: harbor-scored-reports
+          path: ${{ runner.temp }}/harbor-scored/
+          if-no-files-found: warn
