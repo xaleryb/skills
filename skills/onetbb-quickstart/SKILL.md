@@ -141,3 +141,4 @@ Two things here should not be answered from memory: **the current name and
 signature of an algorithm** (oneTBB renamed and dropped parts of the pre-oneAPI
 API, and the old spellings still compile in some builds) and **how the package is
 found by CMake in the installed layout**.
+
