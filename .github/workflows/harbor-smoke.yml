@@ -125,6 +125,14 @@ jobs:
           python3 tools/check_harbor_job.py harbor-jobs/oracle-smoke/result.json \
             --expected-trials "$EXPECTED" --reward-floor 1.0
 
+      - name: DIAGNOSTIC upload harbor-jobs (proto only)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: harbor-jobs-diagnostic
+          path: harbor-jobs/
+          if-no-files-found: warn
+
       # An oracle failure is almost always inside the container, where the job log
       # shows only the exception type. Print the verifier output so the cause is in
       # the log rather than in an artifact nobody downloads.
